@@ -4,6 +4,7 @@
 
 ### Your AI agent retried the refund. The customer got paid twice. onceguard stops that.
 
+[![CI](https://github.com/s78519300-creator/onceguard/actions/workflows/ci.yml/badge.svg)](https://github.com/s78519300-creator/onceguard/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/dependencies-0-34d399)
 ![License](https://img.shields.io/badge/license-MIT-a78bfa)
