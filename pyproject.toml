@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "onceguard"
+version = "0.1.0"
+description = "Make an AI agent's side effects happen once: blocks duplicate refunds, emails and writes when the agent retries after a timeout."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "Shalu Kumari"}]
+keywords = ["ai-agents", "idempotency", "tool-calling", "reliability", "llm"]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+onceguard = "onceguard.cli:main"
+
+[tool.setuptools]
+packages = ["onceguard"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 140
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
