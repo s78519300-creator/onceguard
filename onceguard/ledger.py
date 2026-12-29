@@ -19,7 +19,7 @@ STATES = ("started", "succeeded", "failed", "unknown")
 
 COLUMNS = (
     "key", "tool", "identity", "scope", "state", "result", "error", "attempts",
-    "blocked", "verified_empty", "lease_until", "created_at", "updated_at", "grp",
+    "blocked", "verified_empty", "lease_until", "created_at", "updated_at", "grp", "was_unknown",
 )  # fmt: skip
 
 SCHEMA = """
@@ -37,7 +37,13 @@ CREATE TABLE IF NOT EXISTS onceguard_operations (
     lease_until {float} NOT NULL DEFAULT 0,
     created_at {float} NOT NULL,
     updated_at {float} NOT NULL,
-    grp TEXT NOT NULL DEFAULT ''
+    grp TEXT NOT NULL DEFAULT '',
+    was_unknown INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS onceguard_notices (
+    op_key TEXT NOT NULL,
+    attempted_key TEXT NOT NULL,
+    PRIMARY KEY (op_key, attempted_key)
 );
 CREATE TABLE IF NOT EXISTS onceguard_events (
     id {serial},
@@ -67,6 +73,7 @@ class Operation:
     created_at: float
     updated_at: float
     grp: str = ""
+    was_unknown: bool = False
 
 
 def _operation(row: tuple) -> Operation:
@@ -74,6 +81,7 @@ def _operation(row: tuple) -> Operation:
     data["identity"] = json.loads(data["identity"])
     data["result"] = json.loads(data["result"]) if data["result"] is not None else None
     data["verified_empty"] = bool(data["verified_empty"])
+    data["was_unknown"] = bool(data["was_unknown"])
     return Operation(**data)
 
 
@@ -130,6 +138,10 @@ class BaseLedger:
         while another operation of the same tool, scope and group is still
         ``started`` or ``unknown``. The returned record is then that other
         operation (its ``key`` differs from the one asked for).
+
+        It is also refused once when an operation in the group was unknown
+        for a while and has since been confirmed as done: the caller gets that
+        record first, so the hold being cleared never sends anything by itself.
         """
         now = self.clock()
         with self._tx() as run:
@@ -150,13 +162,26 @@ class BaseLedger:
                     other = _operation(tuple(row))
                     if other.state == "started" and other.lease_until <= now:
                         run(
-                            "UPDATE onceguard_operations SET state='unknown', error=?, updated_at=? WHERE key=?",
+                            "UPDATE onceguard_operations SET state='unknown', was_unknown=1, error=?, updated_at=? WHERE key=?",
                             ("worker stopped before recording an outcome", now, other.key),
                         )
                         self._log(run, other.key, "unknown", {"reason": "lease expired"})
                     run("UPDATE onceguard_operations SET blocked=blocked+1 WHERE key=?", (other.key,))
                     self._log(run, other.key, "group_blocked", {"attempted": identity})
                     return False, self._read(run, other.key)
+                if would_start:
+                    row = run(
+                        f"{SELECT} WHERE tool = ? AND scope = ? AND grp = ? AND key <> ? AND state = 'succeeded'"
+                        " AND was_unknown = 1 AND NOT EXISTS (SELECT 1 FROM onceguard_notices n"
+                        " WHERE n.op_key = onceguard_operations.key AND n.attempted_key = ?)"
+                        " ORDER BY updated_at, key LIMIT 1",
+                        (tool, scope, group, key, key),
+                    ).fetchone()
+                    if row:
+                        confirmed = _operation(tuple(row))
+                        self._note_seen(run, confirmed.key, key)
+                        self._log(run, confirmed.key, "group_notice", {"attempted": identity})
+                        return False, confirmed
             inserted = run(
                 "INSERT INTO onceguard_operations"
                 " (key, tool, identity, scope, state, attempts, lease_until, created_at, updated_at, grp)"
@@ -178,7 +203,7 @@ class BaseLedger:
                 return True, self._read(run, key)
             if current.state == "started" and current.lease_until <= now:
                 run(
-                    "UPDATE onceguard_operations SET state='unknown', error=?, updated_at=? WHERE key=?",
+                    "UPDATE onceguard_operations SET state='unknown', was_unknown=1, error=?, updated_at=? WHERE key=?",
                     ("worker stopped before recording an outcome", now, key),
                 )
                 self._log(run, key, "unknown", {"reason": "lease expired"})
@@ -186,6 +211,17 @@ class BaseLedger:
             current = self._read(run, key)
             self._log(run, key, "blocked", {"state": current.state})
             return False, current
+
+    def _note_seen(self, run, op_key: str, attempted_key: str) -> None:
+        run(
+            "INSERT INTO onceguard_notices (op_key, attempted_key) VALUES (?, ?) ON CONFLICT DO NOTHING",
+            (op_key, attempted_key),
+        )
+
+    def note_seen(self, op_key: str, attempted_key: str) -> None:
+        """Record that the caller of ``attempted_key`` was told ``op_key`` is confirmed."""
+        with self._tx() as run:
+            self._note_seen(run, op_key, attempted_key)
 
     def reclaim_unknown(self, key: str, lease: float) -> bool:
         """Take an ``unknown`` operation back to ``started`` for a deliberate retry."""
@@ -205,8 +241,9 @@ class BaseLedger:
             raise ValueError(f"cannot finish an operation as {state!r}")
         with self._tx() as run:
             run(
-                "UPDATE onceguard_operations SET state=?, result=?, error=?, lease_until=0, updated_at=? WHERE key=?",
-                (state, None if result is None else json.dumps(result, default=str), error, self.clock(), key),
+                "UPDATE onceguard_operations SET state=?, result=?, error=?, lease_until=0, updated_at=?,"
+                " was_unknown = CASE WHEN ? = 'unknown' THEN 1 ELSE was_unknown END WHERE key=?",
+                (state, None if result is None else json.dumps(result, default=str), error, self.clock(), state, key),
             )
             self._log(run, key, state, {"source": source, "error": error})
 
@@ -247,8 +284,9 @@ class Ledger(BaseLedger):
         conn = self._conn()
         conn.executescript(SCHEMA.format(float="REAL", serial="INTEGER PRIMARY KEY AUTOINCREMENT"))
         columns = {row[1] for row in conn.execute("PRAGMA table_info(onceguard_operations)")}
-        if "grp" not in columns:  # ledger file created before 0.4.0
-            conn.execute("ALTER TABLE onceguard_operations ADD COLUMN grp TEXT NOT NULL DEFAULT ''")
+        for column, kind in (("grp", "TEXT NOT NULL DEFAULT ''"), ("was_unknown", "INTEGER NOT NULL DEFAULT 0")):
+            if column not in columns:  # ledger file created by an earlier version
+                conn.execute(f"ALTER TABLE onceguard_operations ADD COLUMN {column} {kind}")
 
     def _conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
@@ -306,6 +344,7 @@ class PostgresLedger(BaseLedger):
             for statement in SCHEMA.format(float="DOUBLE PRECISION", serial="BIGSERIAL PRIMARY KEY").split(";"):
                 run(statement)
             run("ALTER TABLE onceguard_operations ADD COLUMN IF NOT EXISTS grp TEXT NOT NULL DEFAULT ''")
+            run("ALTER TABLE onceguard_operations ADD COLUMN IF NOT EXISTS was_unknown INTEGER NOT NULL DEFAULT 0")
 
     def _lock_group(self, run, name: str) -> None:
         run("SELECT pg_advisory_xact_lock(hashtext(?))", (name,))

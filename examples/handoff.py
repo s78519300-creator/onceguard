@@ -40,7 +40,7 @@ def run(mode: str) -> dict:
 
         @guard.effect(
             identity=["order_id", "amount"],
-            group=["order_id"] if mode == "order group" else None,
+            group=["order_id"] if mode.startswith("order group") else None,
             verify=lambda order_id: find_refund(base, order_id),
             is_unknown=response_was_lost,
             name="issue_refund",
@@ -58,10 +58,19 @@ def run(mode: str) -> dict:
             log.append(f"{who}: saw {type(error).__name__}")
 
     attempt("agent A", 42.5, fault="late_apply")  # lands in 1 second; A sees a timeout
-    attempt("agent B", 40.0)  # takes over straight away
-    time.sleep(1.3)  # the first refund has landed by now
-    if any("stopped" in line and line.startswith("agent B") for line in log):
-        attempt("agent B", 40.0)  # B asks again later
+    if mode == "order group, settled by a person":
+        # Overnight the refund lands. A person checks the provider and confirms it
+        # on the dashboard. The hold is gone before agent B ever shows up.
+        time.sleep(1.3)
+        landed = provider.find(ORDER)[0]
+        guard.resolve(guard.ledger.list("unknown")[0].key, "succeeded", result=landed)
+        log.append("a person: confirmed the $42.50 refund on the dashboard")
+        attempt("agent B", 40.0)  # B's first try: told about the confirmed refund, nothing sent
+    else:
+        attempt("agent B", 40.0)  # takes over straight away
+        time.sleep(1.3)  # the first refund has landed by now
+        if any("stopped" in line and line.startswith("agent B") for line in log):
+            attempt("agent B", 40.0)  # B asks again later
     time.sleep(0.2)
     applied = [refund["amount"] for refund in provider.find(ORDER)]
     server.shutdown()
@@ -69,13 +78,14 @@ def run(mode: str) -> dict:
 
 
 def main() -> int:
-    results = [run(mode) for mode in ("unguarded", "order+amount key", "order group")]
+    modes = ("unguarded", "order+amount key", "order group", "order group, settled by a person")
+    results = [run(mode) for mode in modes]
     for result in results:
         paid = " + ".join(f"${amount:.2f}" for amount in result["applied"]) or "nothing"
         print(f"\n{result['mode']}: customer received {paid} = ${result['total']:.2f}")
         for line in result["log"]:
             print(f"  {line}")
-    return 0 if results[-1]["applied"] == [42.5] else 1
+    return 0 if all(result["applied"] == [42.5] for result in results[2:]) else 1
 
 
 if __name__ == "__main__":

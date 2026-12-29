@@ -43,8 +43,10 @@ class GroupBlocked(GuardError):
     """A different operation in the same group is still open, or was only just settled.
 
     ``operation`` is that earlier operation. ``phase`` is ``"running"``,
-    ``"unconfirmed"`` (sent, outcome unknown) or ``"just_confirmed"`` (this
-    call's lookup found it; nothing new was sent, decide again knowing that).
+    ``"unconfirmed"`` (sent, outcome unknown), ``"just_confirmed"`` (this
+    call's lookup found it) or ``"confirmed"`` (it was settled earlier, by a
+    lookup or a person, and this caller had not been told yet). In the last
+    two nothing new was sent: decide again knowing the earlier one went through.
     """
 
     def __init__(self, message: str, operation: Operation, phase: str) -> None:
@@ -232,10 +234,17 @@ class Guard:
                     operation, "unresolved" if verify is not None else "pending",
                 ) from cause
 
-            def blocked_by(earlier: Operation):
+            def blocked_by(earlier: Operation, key: str):
                 """Another operation in the group is open. Try to settle it, then refuse."""
                 about = ", ".join(f"{name} {earlier.identity.get(name)!r}" for name in group_fields)
                 what = json.dumps(earlier.identity, default=str)
+                if earlier.state == "succeeded":
+                    raise GroupBlocked(
+                        f"An earlier '{tool}' for the same {about} was unconfirmed for a while and has since been confirmed "
+                        f"as done ({what}, result {json.dumps(earlier.result, default=str)}). Nothing new was sent. "
+                        f"Check whether this new one is still wanted before calling again.",
+                        earlier, "confirmed",
+                    )
                 if earlier.state == "started":
                     raise GroupBlocked(
                         f"Another '{tool}' for the same {about} is running right now ({what}). "
@@ -247,6 +256,7 @@ class Guard:
                     found = yield "user", lambda: run_verify(earlier.identity)
                     if found:
                         yield "db", lambda: ledger.finish(earlier.key, "succeeded", result=found, source="verify")
+                        yield "db", lambda: ledger.note_seen(earlier.key, key)
                         yield from emit("reconciled", earlier.key)
                         confirmed = yield "db", lambda: ledger.get(earlier.key)
                         raise GroupBlocked(
@@ -273,7 +283,7 @@ class Guard:
                 if owned:
                     return (yield from execute(key, values))
                 if operation.key != key:
-                    return (yield from blocked_by(operation))
+                    return (yield from blocked_by(operation, key))
                 if operation.state == "succeeded":
                     yield from emit("replayed", key)
                     return operation.result

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+- Clearing a hold no longer sends anything by itself. When a refund that was unconfirmed is later settled as done, by a lookup or by a person, the next different request in that group is refused once with phase `confirmed` and the earlier record. Suggested by the Basira team.
+
 ## 0.4.0
 
 - `group=[...]` on `Guard.effect`: while one operation in a group is running or unconfirmed, a different operation in the same group is refused with `GroupBlocked`. Covers the handoff case raised by the Basira team: an unconfirmed $42.50 refund, then a second agent sending $40 on the same order.

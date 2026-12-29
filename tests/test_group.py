@@ -208,3 +208,65 @@ def test_ledger_file_from_an_older_version_is_upgraded(tmp_path):
     old.close()
     ledger = open_ledger(path)
     assert ledger.get("og_old").result == {"ok": True} and ledger.get("og_old").grp == ""
+
+
+def test_hold_cleared_by_a_person_does_not_send_the_second_refund_unseen(guard):
+    """Confirming the first refund must reach the next agent before it decides."""
+    bank = Bank()
+    tool = make_tool(guard, bank)
+    bank.lose_next = True
+    with pytest.raises(EffectUnknown) as first:
+        tool("ORD-7", 42.5)
+    with pytest.raises(GroupBlocked):
+        tool("ORD-7", 40)
+    guard.resolve(first.value.operation.key, "succeeded", result={"refund_id": "RF-1", "amount": 42.5})
+    with pytest.raises(GroupBlocked) as told:
+        tool("ORD-7", 40)
+    assert told.value.phase == "confirmed" and "RF-1" in str(told.value)
+    assert [refund["amount"] for refund in bank.refunds] == [42.5]
+    # Having been told, the agent may still decide the $40 is wanted.
+    assert tool("ORD-7", 40)["amount"] == 40
+
+
+def test_hold_cleared_by_the_first_agents_own_lookup_is_also_announced(guard, clock):
+    bank = Bank()
+    tool = make_tool(guard, bank, verify=bank.find, settle_seconds=60)
+    bank.lose_next = True
+    with pytest.raises(EffectUnknown):
+        tool("ORD-7", 42.5, apply=False)
+    bank.refunds.append({"refund_id": "RF-LATE", "order_id": "ORD-7", "amount": 42.5})
+    clock.now += 3600
+    assert tool("ORD-7", 42.5)["refund_id"] == "RF-LATE"  # agent A checks again and confirms it
+    with pytest.raises(GroupBlocked) as told:
+        tool("ORD-7", 40)  # agent B arrives after the hold is gone
+    assert told.value.phase == "confirmed" and len(bank.refunds) == 1
+
+
+def test_each_new_request_is_told_once_and_only_once(guard):
+    bank = Bank()
+    tool = make_tool(guard, bank)
+    bank.lose_next = True
+    with pytest.raises(EffectUnknown) as first:
+        tool("ORD-7", 42.5)
+    guard.resolve(first.value.operation.key, "succeeded", result={"refund_id": "RF-1"})
+    for amount in (40, 39):
+        with pytest.raises(GroupBlocked):
+            tool("ORD-7", amount)
+        assert tool("ORD-7", amount)["amount"] == amount
+
+
+def test_refund_that_was_never_in_doubt_needs_no_announcement(guard):
+    bank = Bank()
+    tool = make_tool(guard, bank)
+    tool("ORD-7", 42.5)
+    assert tool("ORD-7", 40)["amount"] == 40
+
+
+def test_first_refund_settled_as_failed_needs_no_announcement(guard):
+    bank = Bank()
+    tool = make_tool(guard, bank)
+    bank.lose_next = True
+    with pytest.raises(EffectUnknown) as first:
+        tool("ORD-7", 42.5, apply=False)
+    guard.resolve(first.value.operation.key, "failed")
+    assert tool("ORD-7", 40)["amount"] == 40
