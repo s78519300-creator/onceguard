@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0
+
+- `async def` tools are supported, with sync or async verify lookups. A task cancelled mid-call is recorded as unknown.
+- `PostgresLedger` for workers on several machines: `Guard("postgresql://...")`. Install with `pip install "onceguard[postgres]"`.
+- `open_ledger` picks the backend from a file path or a `postgresql://` address; the command line accepts both.
+- Tables are now named `onceguard_operations` and `onceguard_events`. A 0.1.0 SQLite file is not migrated; start a new one.
+- The whole test suite runs against both backends when `ONCEGUARD_TEST_DSN` is set.
+
 ## 0.1.0
 
 - `Guard.effect` decorator: one execution per business operation, replay of the first result, `InFlight` and `EffectUnknown` messages written for the model.

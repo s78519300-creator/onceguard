@@ -49,7 +49,7 @@ def stubborn_agent(tool, order_id: str) -> str:
     return "told the user: could not confirm"
 
 
-def run(mode: str, orders: int, seed: int) -> dict:
+def run(mode: str, orders: int, seed: int, ledger: str | None = None) -> dict:
     honor = mode == "guarded+provider-keys"
     provider = Provider(hang=0.6, late=0.5, honor_keys=honor, seed=seed)
     server = serve(provider)
@@ -61,7 +61,7 @@ def run(mode: str, orders: int, seed: int) -> dict:
         def tool(order_id, amount):
             return issue_refund(base, order_id, amount)
     else:
-        guard = Guard(Path(tempfile.mkdtemp()) / "ledger.db")
+        guard = Guard(ledger or Path(tempfile.mkdtemp()) / "ledger.db")
 
         @guard.effect(
             identity=["order_id", "amount"],
@@ -121,8 +121,10 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--orders", type=int, default=300)
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--ledger", help="postgresql:// address of an EMPTY database or schema (default: a temporary SQLite file)")
     options = parser.parse_args()
-    results = [run(mode, options.orders, options.seed) for mode in ("unguarded", "guarded", "guarded+provider-keys")]
+    modes = ("unguarded", "guarded") if options.ledger else ("unguarded", "guarded", "guarded+provider-keys")
+    results = [run(mode, options.orders, options.seed, options.ledger) for mode in modes]
     rows = [
         ("orders", "orders"),
         ("refunded exactly once", "refunded_once"),

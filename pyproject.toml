@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "onceguard"
-version = "0.1.0"
+version = "0.2.0"
 description = "Make an AI agent's side effects happen once: blocks duplicate refunds, emails and writes when the agent retries after a timeout."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,7 +14,8 @@ keywords = ["ai-agents", "idempotency", "tool-calling", "reliability", "llm"]
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6"]
+postgres = ["psycopg[binary]>=3.1"]
+dev = ["pytest>=8", "ruff>=0.6", "psycopg[binary]>=3.1"]
 
 [project.scripts]
 onceguard = "onceguard.cli:main"

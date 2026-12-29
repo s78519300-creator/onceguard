@@ -15,7 +15,7 @@ An agent calls `issue_refund`. The payment provider applies the refund, but the 
 
 onceguard is a small Python library that wraps the tools that change something (refunds, emails, orders, tickets, database writes). Each business operation is executed once. A retry gets the first result back from a ledger, or a clear "outcome unknown, do not call again" message for the model, instead of a second execution.
 
-No dependencies. No API key. One decorator.
+No dependencies for the default SQLite ledger. No API key. One decorator. Works with normal and `async def` tools, on one machine or on many with Postgres.
 
 ## The numbers
 
@@ -23,14 +23,14 @@ No dependencies. No API key. One decorator.
 
 | 300 refund requests of $42.50 | Unguarded | With onceguard | onceguard + provider keys |
 |---|---|---|---|
-| Refunded exactly once | 223 | 279 | 295 |
-| **Refunded twice or more** | **77** | **0** | **0** |
-| **Extra money paid out** | **$4,717.50** | **$0** | **$0** |
-| Duplicate calls stopped | – | 200 | 200 |
+| Refunded exactly once | 221 | 279 | 295 |
+| **Refunded twice or more** | **78** | **0** | **0** |
+| **Extra money paid out** | **$4,547.50** | **$0** | **$0** |
+| Duplicate calls stopped | – | 202 | 199 |
 | Outcome unknown, handed to a person | – | 21 | 4 |
 | Agent said "refunded" when it was not | 0 | 0 | 0 |
 
-One run on my machine with the default seed. Exact counts move a little between runs because the timing is real; the two guarded columns had zero duplicates in every run. The agent's retry policy is scripted, so no language model is involved in these numbers.
+One run with the default seed and the SQLite ledger. The timing is real, so the unguarded column moves between runs: 77 to 87 double refunds across five runs, one of them on the Postgres ledger. Both guarded columns had zero double refunds in every run. The agent's retry policy is scripted, so no language model is involved in these numbers.
 
 The trade is visible in the table: without a guard every order "succeeds" and a quarter of them are paid twice. With the guard nothing is paid twice, and the cases nobody can confirm are listed for a person instead of being guessed.
 
@@ -51,6 +51,14 @@ guard = Guard("ledger.db")
 @guard.effect(identity=["order_id", "amount"], verify=find_refund)
 def issue_refund(order_id, amount):
     return payments.refund(order_id, amount)
+```
+
+Async tools work the same way, and `verify` may be async too:
+
+```python
+@guard.effect(identity=["order_id", "amount"], verify=find_refund)
+async def issue_refund(order_id, amount):
+    return await payments.refund(order_id, amount)
 ```
 
 `identity` names the arguments that make two calls the same business operation. `verify` is a read-only lookup that returns the record if the effect exists. Give `issue_refund` to your agent as a tool exactly as before.
@@ -100,6 +108,20 @@ If the tool has an `idempotency_key` parameter, onceguard passes the operation k
 
 By default a timeout, a dropped connection, and any exception whose class name contains "Timeout" count as "may have happened". Every other exception is a definite failure. HTTP status codes differ by provider, so pass `is_unknown` to say which ones leave the outcome open. `examples/refund_tool.py` shows one.
 
+## Several machines: Postgres
+
+The default ledger is one SQLite file, which covers threads and processes on one machine. When workers run on several machines, point them at one Postgres database:
+
+```bash
+pip install "onceguard[postgres]"
+```
+
+```python
+guard = Guard("postgresql://user@db-host:5432/agents")
+```
+
+The tables (`onceguard_operations`, `onceguard_events`) are created on first use. A claim locks the operation's row, so two workers on different machines cannot both execute it. The command line takes the same address: `onceguard --db postgresql://... list`.
+
 ## When nobody can tell
 
 Some outcomes can't be settled by code: the request was sent, no answer came, and the lookup finds nothing. That does not prove failure, so onceguard won't send it again unless the provider deduplicates. A person checks the real system and settles it:
@@ -116,7 +138,7 @@ onceguard --db ledger.db stats
 
 ## How it was tested
 
-`pytest` runs 23 tests. The end-to-end ones use real HTTP calls to the fake provider with real timeouts, and separate operating-system processes sharing one ledger file:
+`pytest` runs 29 tests on SQLite. With `ONCEGUARD_TEST_DSN` set to a Postgres address, every ledger test runs on both backends: 57 tests, run here against a real PostgreSQL 16 server. The end-to-end ones use real HTTP calls to the fake provider with real timeouts, and separate operating-system processes sharing one ledger:
 
 | Scenario | Checked |
 |---|---|
@@ -127,6 +149,8 @@ onceguard --db ledger.db stats
 | Worker process is killed with `SIGKILL` after sending the request | Next worker is told "in flight", then after the lease finds the refund by lookup. One refund |
 | Eight processes send the same refund at the same moment | One request reaches the provider |
 | Refund lands after the timeout (late commit) | Stays pending inside the settle window, then found by lookup |
+| 50 asyncio tasks call the same async tool at once | One execution |
+| An asyncio task is cancelled while the request is on the wire | Recorded as unknown, later calls are not allowed to resend |
 | 60-order simulation, guarded and unguarded | Duplicates only without the guard |
 
 ## Limits
@@ -134,8 +158,8 @@ onceguard --db ledger.db stats
 - **It needs a stable identity.** Two different operations with the same identity fields look like one. Use `scope` or `window_seconds` when a customer can legitimately get the same refund twice.
 - **"Not found" is not "failed".** Without `provider_idempotent`, a dropped request stays unknown until a person resolves it. That is on purpose.
 - **A lookup result is trusted as given.** onceguard does not compare the record with the request, so `verify` must look up the right thing.
-- **SQLite ledger, one host.** Threads and processes on one machine are covered and tested. Workers on several machines need a shared database, which is not built yet.
-- **Sync functions only.** `async def` tools are not supported yet.
+- **Postgres leases use the workers' clocks.** Keep machines time-synced and `lease_seconds` far larger than any clock difference. Other databases (MySQL, Redis) are not supported.
+- **Sync tools block while they wait for the ledger.** In async tools the ledger calls run in a worker thread.
 - **Tool results must be JSON-serialisable**, because they are stored and replayed.
 - **Tested with a scripted agent and a fake provider.** It has not been run against a real payment provider or in a production agent.
 
@@ -147,6 +171,7 @@ If your agent refunds, emails, books or writes to a CRM and you want its write p
 
 ```bash
 pytest
+ONCEGUARD_TEST_DSN=postgresql://postgres@127.0.0.1:5432/postgres pytest   # also run on Postgres
 ruff check .
 python examples/simulate.py --orders 300
 ```

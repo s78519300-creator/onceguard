@@ -9,14 +9,14 @@ import time
 from collections import Counter
 
 from .guard import Guard
-from .ledger import STATES, Ledger
+from .ledger import STATES, BaseLedger, open_ledger
 
 
 def _when(stamp: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(stamp))
 
 
-def export_afr(ledger: Ledger) -> list[dict]:
+def export_afr(ledger: BaseLedger) -> list[dict]:
     """Ledger history as Agent Flight Recorder events (one run per scope)."""
     operations = {operation.key: operation for operation in ledger.list()}
     steps: Counter[str] = Counter()
@@ -44,7 +44,7 @@ def export_afr(ledger: Ledger) -> list[dict]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="onceguard", description="Inspect and settle guarded agent actions.")
-    parser.add_argument("--db", default="onceguard.db", help="ledger file (default: onceguard.db)")
+    parser.add_argument("--db", default="onceguard.db", help="ledger file or postgresql:// address (default: onceguard.db)")
     commands = parser.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("list", help="list operations")
     listing.add_argument("--state", choices=STATES)
@@ -63,7 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    ledger = Ledger(args.db)
+    ledger = open_ledger(args.db)
     if args.command == "list":
         for operation in ledger.list(args.state):
             identity = json.dumps(operation.identity)

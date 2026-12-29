@@ -10,7 +10,7 @@ import pytest
 from fake_provider import Provider, serve
 from simulate import run
 
-from onceguard import Ledger
+from onceguard import open_ledger
 from onceguard.cli import export_afr, main
 
 WORKER = str(Path(__file__).with_name("worker.py"))
@@ -35,37 +35,37 @@ def finish(process):
     return json.loads(out) if out.strip() else None
 
 
-def test_retry_after_a_lost_response_does_not_refund_twice(tmp_path, provider):
-    db = tmp_path / "ledger.db"
+def test_retry_after_a_lost_response_does_not_refund_twice(ledger_target, provider):
+    db = ledger_target
     first = finish(spawn(db, provider, "ORD-1", "apply_then_hang"))
     second = finish(spawn(db, provider, "ORD-1"))
     assert first["result"]["refund_id"] == second["result"]["refund_id"]
     assert len(provider.find("ORD-1")) == 1 and provider.requests == 1
 
 
-def test_500_after_commit_does_not_refund_twice(tmp_path, provider):
-    db = tmp_path / "ledger.db"
+def test_500_after_commit_does_not_refund_twice(ledger_target, provider):
+    db = ledger_target
     for _ in range(3):
         assert "result" in finish(spawn(db, provider, "ORD-2", "apply_then_500"))
     assert len(provider.find("ORD-2")) == 1
 
 
-def test_dropped_request_is_reported_unknown_and_never_resent(tmp_path, provider):
-    db = tmp_path / "ledger.db"
+def test_dropped_request_is_reported_unknown_and_never_resent(ledger_target, provider):
+    db = ledger_target
     answers = [finish(spawn(db, provider, "ORD-3", "drop")) for _ in range(3)]
     assert all(answer["guard"] == "EffectUnknown" for answer in answers)
     assert provider.find("ORD-3") == [] and provider.requests == 1
 
 
-def test_503_is_a_definite_failure_and_may_be_retried(tmp_path, provider):
-    db = tmp_path / "ledger.db"
+def test_503_is_a_definite_failure_and_may_be_retried(ledger_target, provider):
+    db = ledger_target
     assert finish(spawn(db, provider, "ORD-4", "reject")) == {"error": "HTTPError"}
     assert "result" in finish(spawn(db, provider, "ORD-4"))
     assert len(provider.find("ORD-4")) == 1
 
 
-def test_worker_killed_mid_call_is_recovered_by_the_next_worker(tmp_path, provider):
-    db = tmp_path / "ledger.db"
+def test_worker_killed_mid_call_is_recovered_by_the_next_worker(ledger_target, provider):
+    db = ledger_target
     killed = spawn(db, provider, "ORD-5", "die", lease=1)
     assert finish(killed) is None and killed.returncode == -9
     assert len(provider.find("ORD-5")) == 1  # the refund went out before the crash
@@ -76,9 +76,9 @@ def test_worker_killed_mid_call_is_recovered_by_the_next_worker(tmp_path, provid
     assert len(provider.find("ORD-5")) == 1
 
 
-def test_processes_racing_for_one_refund_send_one_request(tmp_path, provider):
-    db = tmp_path / "ledger.db"
-    Ledger(db).close()
+def test_processes_racing_for_one_refund_send_one_request(ledger_target, provider):
+    db = ledger_target
+    open_ledger(db).close()
     workers = [spawn(db, provider, "ORD-6") for _ in range(8)]
     answers = [finish(worker) for worker in workers]
     assert provider.requests == 1 and len(provider.find("ORD-6")) == 1
@@ -93,8 +93,8 @@ def test_simulation_has_duplicates_only_without_the_guard():
     assert guarded["refunded_once"] + guarded["not_refunded"] == 60
 
 
-def test_cli_and_export(tmp_path, provider, capsys):
-    db = tmp_path / "ledger.db"
+def test_cli_and_export(tmp_path, ledger_target, provider, capsys):
+    db = ledger_target
     finish(spawn(db, provider, "ORD-7", "apply_then_hang"))
     answer = finish(spawn(db, provider, "ORD-8", "drop"))
     key = answer["message"].split("operation ")[1].rstrip(").")
@@ -103,7 +103,7 @@ def test_cli_and_export(tmp_path, provider, capsys):
     assert main(["--db", str(db), "resolve", key, "failed", "--note", "checked"]) == 0
     assert main(["--db", str(db), "resolve", key, "failed"]) == 2
     assert main(["--db", str(db), "stats"]) == 0
-    events = export_afr(Ledger(db))
+    events = export_afr(open_ledger(db))
     assert [event["type"] for event in events].count("tool_call") == 2
     assert {event.get("status") for event in events if event["type"] == "tool_result"} == {"unknown", "ok", "error"}
     out = tmp_path / "trace.jsonl"

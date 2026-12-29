@@ -2,7 +2,7 @@ import threading
 
 import pytest
 
-from onceguard import EffectUnknown, Guard, InFlight, Ledger, operation_key
+from onceguard import EffectUnknown, Guard, InFlight, open_ledger, operation_key
 
 
 class Clock:
@@ -40,8 +40,8 @@ def clock():
 
 
 @pytest.fixture
-def guard(tmp_path, clock):
-    return Guard(Ledger(tmp_path / "ledger.db", clock=clock))
+def guard(ledger_target, clock):
+    return Guard(open_ledger(ledger_target, clock=clock))
 
 
 def make_tool(guard, bank, **options):
@@ -159,8 +159,8 @@ def test_resolve_as_failed_allows_a_new_attempt(guard):
     assert tool("A", 5)["refund_id"] == "RF-1"
 
 
-def test_crashed_worker_becomes_unknown_after_the_lease(tmp_path, clock):
-    ledger = Ledger(tmp_path / "ledger.db", clock=clock)
+def test_crashed_worker_becomes_unknown_after_the_lease(ledger_target, clock):
+    ledger = open_ledger(ledger_target, clock=clock)
     key = operation_key("issue_refund", {"order_id": "A", "amount": 5})
     assert ledger.claim(key, "issue_refund", {"order_id": "A", "amount": 5}, "", lease=30)[0]
     # The worker dies here without recording an outcome.
@@ -197,8 +197,8 @@ def test_scope_separates_tenants(guard):
     assert len(bank.refunds) == 2
 
 
-def test_threads_racing_for_one_operation_execute_it_once(tmp_path):
-    guard = Guard(tmp_path / "ledger.db")
+def test_threads_racing_for_one_operation_execute_it_once(ledger_target):
+    guard = Guard(ledger_target)
     executions, outcomes, gate = [], [], threading.Event()
 
     @guard.effect(identity=["order_id"])
@@ -223,9 +223,9 @@ def test_threads_racing_for_one_operation_execute_it_once(tmp_path):
     assert outcomes.count("in flight") + outcomes.count({"refund_id": "RF-1"}) == 12
 
 
-def test_events_are_reported(tmp_path):
+def test_events_are_reported(ledger_target):
     seen = []
-    guard = Guard(tmp_path / "ledger.db", on_event=lambda kind, operation: seen.append(kind))
+    guard = Guard(ledger_target, on_event=lambda kind, operation: seen.append(kind))
     bank = Bank()
     bank.script = ["apply_then_timeout"]
     tool = make_tool(guard, bank, verify=bank.find)

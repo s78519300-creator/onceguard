@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import hashlib
 import inspect
@@ -10,7 +11,7 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from .ledger import Ledger, Operation
+from .ledger import BaseLedger, Operation, open_ledger
 
 
 class GuardError(Exception):
@@ -53,10 +54,10 @@ def operation_key(tool: str, identity: dict[str, Any], scope: str = "") -> str:
 class Guard:
     def __init__(
         self,
-        ledger: Ledger | str | Path = "onceguard.db",
+        ledger: BaseLedger | str | Path = "onceguard.db",
         on_event: Callable[[str, Operation], None] | None = None,
     ) -> None:
-        self.ledger = ledger if isinstance(ledger, Ledger) else Ledger(ledger)
+        self.ledger = ledger if isinstance(ledger, BaseLedger) else open_ledger(ledger)
         self.on_event = on_event
 
     def _emit(self, kind: str, key: str) -> None:
@@ -104,6 +105,7 @@ class Guard:
             signature = inspect.signature(fn)
             tool = name or fn.__name__
             takes_key = key_param in signature.parameters
+            ledger = self.ledger
 
             def bind(args: tuple, kwargs: dict) -> dict[str, Any]:
                 bound = signature.bind_partial(*args, **kwargs)
@@ -112,88 +114,155 @@ class Guard:
                 values.pop(key_param, None)
                 return values
 
+            def describe(values: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
+                ident = values if fields is None else {field: values.get(field) for field in fields}
+                where = scope(**values) if callable(scope) else scope
+                return operation_key(tool, ident, where), ident, where
+
             def run_verify(values: dict[str, Any]) -> Any:
                 params = inspect.signature(verify).parameters
                 if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
                     return verify(**values)
                 return verify(**{k: v for k, v in values.items() if k in params})
 
-            def execute(key: str, values: dict[str, Any]) -> Any:
+            # The logic below is written once as generators. Each ``yield``
+            # hands a step to a driver: ("db", thunk) for a ledger call and
+            # ("user", thunk) for the tool or the verify lookup. The sync
+            # driver runs steps inline; the async driver awaits them.
+
+            def emit(kind: str, key: str):
+                if self.on_event:
+                    operation = yield "db", lambda: ledger.get(key)
+                    if operation:
+                        self.on_event(kind, operation)
+
+            def execute(key: str, values: dict[str, Any]):
                 call_values = {**values, key_param: key} if takes_key else values
                 try:
-                    result = fn(**call_values)
+                    result = yield "user", lambda: fn(**call_values)
                 except BaseException as exc:
+                    if not isinstance(exc, Exception):
+                        # Cancelled or interrupted mid-call: the request may be on the wire.
+                        error = f"{type(exc).__name__}: interrupted"
+                        yield "db", lambda: ledger.finish(key, "unknown", error=error)
+                        raise
                     if is_unknown(exc):
-                        self.ledger.finish(key, "unknown", error=f"{type(exc).__name__}: {exc}")
-                        self._emit("unknown", key)
-                        return reconcile(key, values, just_happened=True, cause=exc)
-                    self.ledger.finish(key, "failed", error=f"{type(exc).__name__}: {exc}")
-                    self._emit("failed", key)
+                        error = f"{type(exc).__name__}: {exc}"
+                        yield "db", lambda: ledger.finish(key, "unknown", error=error)
+                        yield from emit("unknown", key)
+                        return (yield from reconcile(key, values, just_happened=True, cause=exc))
+                    error = f"{type(exc).__name__}: {exc}"
+                    yield "db", lambda: ledger.finish(key, "failed", error=error)
+                    yield from emit("failed", key)
                     raise
-                self.ledger.finish(key, "succeeded", result=result)
-                self._emit("succeeded", key)
+                yield "db", lambda: ledger.finish(key, "succeeded", result=result)
+                yield from emit("succeeded", key)
                 return result
 
-            def reconcile(key: str, values: dict[str, Any], just_happened: bool = False, cause: BaseException | None = None) -> Any:
-                operation = self.ledger.get(key)
-                waited = self.ledger.clock() - operation.updated_at
+            def reconcile(key: str, values: dict[str, Any], just_happened: bool = False, cause: BaseException | None = None):
+                operation = yield "db", lambda: ledger.get(key)
+                waited = ledger.clock() - operation.updated_at
                 settled = waited >= settle_seconds
                 if verify is not None:
-                    found = run_verify(values)
+                    found = yield "user", lambda: run_verify(values)
                     if found:
-                        self.ledger.finish(key, "succeeded", result=found, source="verify")
-                        self._emit("reconciled", key)
+                        yield "db", lambda: ledger.finish(key, "succeeded", result=found, source="verify")
+                        yield from emit("reconciled", key)
                         return found
                     if settled:
-                        self.ledger.mark_verified_empty(key)
+                        yield "db", lambda: ledger.mark_verified_empty(key)
                 if not settled:
+                    operation = yield "db", lambda: ledger.get(key)
                     raise EffectUnknown(
                         f"The outcome of '{tool}' is unknown: the request was sent and no answer came back. "
                         f"Do not call it again yet and do not tell the user it succeeded or failed. "
                         f"Check again in {max(settle_seconds - waited, 0):.0f} seconds.",
-                        self.ledger.get(key), "pending", retry_after=max(settle_seconds - waited, 0.0),
+                        operation, "pending", retry_after=max(settle_seconds - waited, 0.0),
                     ) from cause
                 if provider_idempotent and takes_key and not just_happened:
-                    if self.ledger.reclaim_unknown(key, lease_seconds):
-                        self._emit("retry_same_key", key)
-                        return execute(key, values)
+                    if (yield "db", lambda: ledger.reclaim_unknown(key, lease_seconds)):
+                        yield from emit("retry_same_key", key)
+                        return (yield from execute(key, values))
                 if verify is None and not just_happened:
                     detail = "There is no way to check it automatically."
                 elif verify is None:
                     detail = "Nothing has confirmed it either way."
                 else:
                     detail = "A lookup found no record of it, which does not prove it failed."
+                operation = yield "db", lambda: ledger.get(key)
                 raise EffectUnknown(
                     f"The outcome of '{tool}' is unknown: the request was sent and no answer came back. {detail} "
                     f"Do not call it again. Tell the user you cannot confirm the result and escalate to a person "
                     f"(operation {key}).",
-                    self.ledger.get(key), "unresolved" if verify is not None else "pending",
+                    operation, "unresolved" if verify is not None else "pending",
                 ) from cause
 
-            @functools.wraps(fn)
-            def wrapper(*args: Any, **kwargs: Any) -> Any:
-                values = bind(args, kwargs)
-                ident = values if fields is None else {field: values.get(field) for field in fields}
-                where = scope(**values) if callable(scope) else scope
-                key = operation_key(tool, ident, where)
-                owned, operation = self.ledger.claim(key, tool, ident, where, lease_seconds, window_seconds)
+            def call(values: dict[str, Any]):
+                key, ident, where = describe(values)
+                owned, operation = yield "db", lambda: ledger.claim(key, tool, ident, where, lease_seconds, window_seconds)
                 if owned:
-                    return execute(key, values)
+                    return (yield from execute(key, values))
                 if operation.state == "succeeded":
-                    self._emit("replayed", key)
+                    yield from emit("replayed", key)
                     return operation.result
                 if operation.state == "started":
                     raise InFlight(
                         f"'{tool}' is already running for these arguments. Do not call it again; wait for its result.",
                         operation,
                     )
-                return reconcile(key, values)
+                return (yield from reconcile(key, values))
 
-            wrapper.onceguard_key = lambda *a, **k: operation_key(  # type: ignore[attr-defined]
-                tool,
-                bind(a, k) if fields is None else {field: bind(a, k).get(field) for field in fields},
-                scope(**bind(a, k)) if callable(scope) else scope,
-            )
+            def drive(steps):
+                """Run the generator to completion, executing every step inline."""
+                try:
+                    _, thunk = next(steps)
+                    while True:
+                        try:
+                            value = thunk()
+                            if inspect.isawaitable(value):
+                                if inspect.iscoroutine(value):
+                                    value.close()
+                                raise TypeError(f"'{tool}' or its verify lookup is async; decorate an 'async def' tool instead")
+                        except BaseException as exc:
+                            _, thunk = steps.throw(exc)
+                        else:
+                            _, thunk = steps.send(value)
+                except StopIteration as done:
+                    return done.value
+
+            async def adrive(steps):
+                """Same as ``drive`` for asyncio: ledger calls go to a thread, user code is awaited."""
+                try:
+                    kind, thunk = next(steps)
+                    while True:
+                        try:
+                            if kind == "db":
+                                # Shielded so a cancelled task still records what happened.
+                                value = await asyncio.shield(asyncio.to_thread(thunk))
+                            else:
+                                value = thunk()
+                                if inspect.isawaitable(value):
+                                    value = await value
+                        except BaseException as exc:
+                            kind, thunk = steps.throw(exc)
+                        else:
+                            kind, thunk = steps.send(value)
+                except StopIteration as done:
+                    return done.value
+
+            if inspect.iscoroutinefunction(fn):
+
+                @functools.wraps(fn)
+                async def wrapper(*args: Any, **kwargs: Any) -> Any:
+                    return await adrive(call(bind(args, kwargs)))
+
+            else:
+
+                @functools.wraps(fn)
+                def wrapper(*args: Any, **kwargs: Any) -> Any:
+                    return drive(call(bind(args, kwargs)))
+
+            wrapper.onceguard_key = lambda *a, **k: describe(bind(a, k))[0]  # type: ignore[attr-defined]
             return wrapper
 
         return decorate
