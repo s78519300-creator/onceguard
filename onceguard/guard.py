@@ -39,6 +39,19 @@ class InFlight(GuardError):
     """Another worker is executing this exact operation right now."""
 
 
+class GroupBlocked(GuardError):
+    """A different operation in the same group is still open, or was only just settled.
+
+    ``operation`` is that earlier operation. ``phase`` is ``"running"``,
+    ``"unconfirmed"`` (sent, outcome unknown) or ``"just_confirmed"`` (this
+    call's lookup found it; nothing new was sent, decide again knowing that).
+    """
+
+    def __init__(self, message: str, operation: Operation, phase: str) -> None:
+        super().__init__(message, operation)
+        self.phase = phase
+
+
 def _looks_like_lost_response(exc: BaseException) -> bool:
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
@@ -72,6 +85,7 @@ class Guard:
         *,
         verify: Callable[..., Any] | None = None,
         name: str | None = None,
+        group: Iterable[str] | None = None,
         scope: str | Callable[..., str] = "",
         key_param: str = "idempotency_key",
         provider_idempotent: bool = False,
@@ -86,6 +100,11 @@ class Guard:
             operation (``["order_id", "amount"]``). Default: every argument.
         verify: a read-only lookup. It gets the same arguments (those it
             accepts) and returns the record if the effect exists, else ``None``.
+        group: argument names that tie related operations together
+            (``["order_id"]``). While one operation in a group is running or
+            unconfirmed, a *different* one in the same group is refused with
+            ``GroupBlocked``, so a second agent cannot send a $40 refund on an
+            order whose $42.50 refund is still an open question.
         scope: extra text mixed into the key, such as a tenant or ticket id.
         key_param: if the tool has a parameter with this name, the operation
             key is passed in, so the provider can deduplicate too.
@@ -100,6 +119,7 @@ class Guard:
             (effect unknown) rather than "definitely failed".
         """
         fields = list(identity) if identity is not None else None
+        group_fields = list(group) if group is not None else None
 
         def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
             signature = inspect.signature(fn)
@@ -118,6 +138,21 @@ class Guard:
                 ident = values if fields is None else {field: values.get(field) for field in fields}
                 where = scope(**values) if callable(scope) else scope
                 return operation_key(tool, ident, where), ident, where
+
+            def group_key(values: dict[str, Any]) -> str:
+                if not group_fields:
+                    return ""
+                return json.dumps({field: values.get(field) for field in group_fields}, sort_keys=True, default=str)
+
+            def can_verify_from(values: dict[str, Any]) -> bool:
+                """Whether a stored identity has every argument the lookup requires."""
+                if verify is None:
+                    return False
+                for param in inspect.signature(verify).parameters.values():
+                    positional = param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY)
+                    if positional and param.default is param.empty and param.name not in values:
+                        return False
+                return True
 
             def run_verify(values: dict[str, Any]) -> Any:
                 params = inspect.signature(verify).parameters
@@ -197,11 +232,48 @@ class Guard:
                     operation, "unresolved" if verify is not None else "pending",
                 ) from cause
 
+            def blocked_by(earlier: Operation):
+                """Another operation in the group is open. Try to settle it, then refuse."""
+                about = ", ".join(f"{name} {earlier.identity.get(name)!r}" for name in group_fields)
+                what = json.dumps(earlier.identity, default=str)
+                if earlier.state == "started":
+                    raise GroupBlocked(
+                        f"Another '{tool}' for the same {about} is running right now ({what}). "
+                        f"Do not send a new one; wait for its result.",
+                        earlier, "running",
+                    )
+                settled = ledger.clock() - earlier.updated_at >= settle_seconds
+                if can_verify_from(earlier.identity):
+                    found = yield "user", lambda: run_verify(earlier.identity)
+                    if found:
+                        yield "db", lambda: ledger.finish(earlier.key, "succeeded", result=found, source="verify")
+                        yield from emit("reconciled", earlier.key)
+                        confirmed = yield "db", lambda: ledger.get(earlier.key)
+                        raise GroupBlocked(
+                            f"An earlier '{tool}' for the same {about} was sent before and has just been confirmed as done "
+                            f"({what}, result {json.dumps(found, default=str)}). Nothing new was sent. "
+                            f"Check whether this new one is still wanted before calling again.",
+                            confirmed, "just_confirmed",
+                        )
+                    if settled:
+                        yield "db", lambda: ledger.mark_verified_empty(earlier.key)
+                raise GroupBlocked(
+                    f"An earlier '{tool}' for the same {about} was sent and is not confirmed ({what}). "
+                    f"Do not send a new one: both could apply. Tell the user it is still being checked and escalate to a "
+                    f"person (operation {earlier.key}).",
+                    earlier, "unconfirmed",
+                )
+
             def call(values: dict[str, Any]):
                 key, ident, where = describe(values)
-                owned, operation = yield "db", lambda: ledger.claim(key, tool, ident, where, lease_seconds, window_seconds)
+                grouped = group_key(values)
+                owned, operation = yield "db", lambda: ledger.claim(
+                    key, tool, ident, where, lease_seconds, window_seconds, grouped
+                )
                 if owned:
                     return (yield from execute(key, values))
+                if operation.key != key:
+                    return (yield from blocked_by(operation))
                 if operation.state == "succeeded":
                     yield from emit("replayed", key)
                     return operation.result

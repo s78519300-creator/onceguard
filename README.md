@@ -88,6 +88,30 @@ flowchart TD
 
 The text of `EffectUnknown` and `InFlight` is written for the model. Return `str(error)` as the tool result and the agent is told not to call again and not to claim success or failure.
 
+## Handoffs: when a second agent picks a different amount
+
+The key is "order and amount", so a retry of the same refund is caught. But suppose a $42.50 refund is still unconfirmed, and the next agent on the same customer decides on $40 after a small fee. That is a different key, so both could go out.
+
+Add a `group`. While one operation in a group is running or unconfirmed, a different one in the same group is refused:
+
+```python
+@guard.effect(identity=["order_id", "amount"], group=["order_id"], verify=find_refund)
+def issue_refund(order_id, amount): ...
+```
+
+The second agent gets `GroupBlocked`, with a message written for the model:
+
+- `unconfirmed`: an earlier refund for this order was sent and is not confirmed. Do not send a new one.
+- `just_confirmed`: this call's lookup found the earlier refund. Nothing new was sent; decide again knowing that.
+- `running`: another worker is sending one right now.
+
+Once the earlier refund is settled, by lookup or by a person, the order is open again, and a second refund is a decision instead of an accident. `python examples/handoff.py` runs this against the fake provider:
+
+```text
+order+amount key: customer received $40.00 + $42.50 = $82.50
+order group:      customer received $42.50 = $42.50
+```
+
 ## Options
 
 ```python
@@ -97,6 +121,7 @@ The text of `EffectUnknown` and `InFlight` is written for the model. Return `str
     is_unknown=response_was_lost,      # which errors mean "may have happened"
     settle_seconds=60,                 # "not found" is too early to trust before this
     provider_idempotent=True,          # provider deduplicates on the key: retry with the same key
+    group=["order_id"],                # refuse a different operation on this order while one is open
     window_seconds=86400,              # the same operation may run again after a day
     scope=lambda order_id, tenant: tenant,  # keep tenants apart
     lease_seconds=120,                 # a worker silent for this long is treated as crashed
@@ -148,7 +173,7 @@ It shows what is waiting for a person, with one button for "it happened" and one
 
 ## How it was tested
 
-`pytest` runs 35 tests on SQLite. With `ONCEGUARD_TEST_DSN` set to a Postgres address, every ledger test runs on both backends: 69 tests, run here against a real PostgreSQL 16 server. The end-to-end ones use real HTTP calls to the fake provider with real timeouts, and separate operating-system processes sharing one ledger:
+`pytest` runs 47 tests on SQLite. With `ONCEGUARD_TEST_DSN` set to a Postgres address, every ledger test runs on both backends: 91 tests, run here against a real PostgreSQL 16 server. The end-to-end ones use real HTTP calls to the fake provider with real timeouts, and separate operating-system processes sharing one ledger:
 
 | Scenario | Checked |
 |---|---|
@@ -162,11 +187,14 @@ It shows what is waiting for a person, with one button for "it happened" and one
 | 50 asyncio tasks call the same async tool at once | One execution |
 | An asyncio task is cancelled while the request is on the wire | Recorded as unknown, later calls are not allowed to resend |
 | 60-order simulation, guarded and unguarded | Duplicates only without the guard |
+| A $42.50 refund is unconfirmed and a second agent sends $40 on the same order | Refused; after the first one lands, the second agent is told it is confirmed. One refund |
+| Six agents send different amounts on one order at the same moment | One request sent |
 | A person settles an unknown refund on the dashboard | The agent's next call gets that result; a forged form and a missing token are rejected |
 
 ## Limits
 
 - **It needs a stable identity.** Two different operations with the same identity fields look like one. Use `scope` or `window_seconds` when a customer can legitimately get the same refund twice.
+- **Groups only stop what goes through the guard.** A refund made by a person in the provider's dashboard, or by a system that does not use the same ledger, is invisible to it.
 - **"Not found" is not "failed".** Without `provider_idempotent`, a dropped request stays unknown until a person resolves it. That is on purpose.
 - **A lookup result is trusted as given.** onceguard does not compare the record with the request, so `verify` must look up the right thing.
 - **Postgres leases use the workers' clocks.** Keep machines time-synced and `lease_seconds` far larger than any clock difference. Other databases (MySQL, Redis) are not supported.

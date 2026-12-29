@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+- `group=[...]` on `Guard.effect`: while one operation in a group is running or unconfirmed, a different operation in the same group is refused with `GroupBlocked`. Covers the handoff case raised by the Basira team: an unconfirmed $42.50 refund, then a second agent sending $40 on the same order.
+- The blocked call runs the earlier operation's lookup. If it finds the record, the earlier operation is settled and the caller is told it was just confirmed.
+- `examples/handoff.py` shows the case end to end against the fake provider.
+- Ledgers created by earlier versions are upgraded in place (one new column).
+
 ## 0.3.0
 
 - `onceguard dashboard`: a web page that lists operations with an unknown outcome and lets a person settle them. JSON endpoints for stats and operations. Local-only by default, token required for any other address.

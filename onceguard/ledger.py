@@ -19,7 +19,7 @@ STATES = ("started", "succeeded", "failed", "unknown")
 
 COLUMNS = (
     "key", "tool", "identity", "scope", "state", "result", "error", "attempts",
-    "blocked", "verified_empty", "lease_until", "created_at", "updated_at",
+    "blocked", "verified_empty", "lease_until", "created_at", "updated_at", "grp",
 )  # fmt: skip
 
 SCHEMA = """
@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS onceguard_operations (
     verified_empty INTEGER NOT NULL DEFAULT 0,
     lease_until {float} NOT NULL DEFAULT 0,
     created_at {float} NOT NULL,
-    updated_at {float} NOT NULL
+    updated_at {float} NOT NULL,
+    grp TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS onceguard_events (
     id {serial},
@@ -65,6 +66,7 @@ class Operation:
     lease_until: float
     created_at: float
     updated_at: float
+    grp: str = ""
 
 
 def _operation(row: tuple) -> Operation:
@@ -92,6 +94,9 @@ class BaseLedger:
     def _tx(self):  # pragma: no cover - implemented by backends
         raise NotImplementedError
 
+    def _lock_group(self, run, name: str) -> None:
+        """Make claims in one group wait for each other. SQLite already does."""
+
     def _log(self, run, key: str, kind: str, detail: Any = None) -> None:
         run(
             "INSERT INTO onceguard_events (key, at, kind, detail) VALUES (?, ?, ?, ?)",
@@ -107,7 +112,7 @@ class BaseLedger:
             return self._read(run, key)
 
     def claim(
-        self, key: str, tool: str, identity: dict, scope: str, lease: float, window: float | None = None
+        self, key: str, tool: str, identity: dict, scope: str, lease: float, window: float | None = None, group: str = ""
     ) -> tuple[bool, Operation]:
         """Try to become the one worker allowed to execute this operation.
 
@@ -120,14 +125,43 @@ class BaseLedger:
         operation is then allowed to happen again). A ``started`` record whose
         lease has run out means the worker died mid-call: nobody knows whether
         the request left the machine, so it becomes ``unknown``.
+
+        With ``group`` set, a claim that would start an execution is refused
+        while another operation of the same tool, scope and group is still
+        ``started`` or ``unknown``. The returned record is then that other
+        operation (its ``key`` differs from the one asked for).
         """
         now = self.clock()
         with self._tx() as run:
+            if group:
+                self._lock_group(run, f"{tool}|{scope}|{group}")
+                mine = self._read(run, key)
+                would_start = (
+                    mine is None
+                    or mine.state == "failed"
+                    or (mine.state == "succeeded" and window is not None and mine.updated_at + window <= now)
+                )
+                row = run(
+                    f"{SELECT} WHERE tool = ? AND scope = ? AND grp = ? AND key <> ? AND state IN ('started', 'unknown')"
+                    f" ORDER BY created_at, key LIMIT 1{self.lock_row}",
+                    (tool, scope, group, key),
+                ).fetchone()
+                if would_start and row:
+                    other = _operation(tuple(row))
+                    if other.state == "started" and other.lease_until <= now:
+                        run(
+                            "UPDATE onceguard_operations SET state='unknown', error=?, updated_at=? WHERE key=?",
+                            ("worker stopped before recording an outcome", now, other.key),
+                        )
+                        self._log(run, other.key, "unknown", {"reason": "lease expired"})
+                    run("UPDATE onceguard_operations SET blocked=blocked+1 WHERE key=?", (other.key,))
+                    self._log(run, other.key, "group_blocked", {"attempted": identity})
+                    return False, self._read(run, other.key)
             inserted = run(
                 "INSERT INTO onceguard_operations"
-                " (key, tool, identity, scope, state, attempts, lease_until, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, 'started', 1, ?, ?, ?) ON CONFLICT (key) DO NOTHING",
-                (key, tool, json.dumps(identity, sort_keys=True, default=str), scope, now + lease, now, now),
+                " (key, tool, identity, scope, state, attempts, lease_until, created_at, updated_at, grp)"
+                " VALUES (?, ?, ?, ?, 'started', 1, ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING",
+                (key, tool, json.dumps(identity, sort_keys=True, default=str), scope, now + lease, now, now, group),
             ).rowcount
             if inserted:
                 self._log(run, key, "started", {"attempt": 1})
@@ -210,7 +244,11 @@ class Ledger(BaseLedger):
         super().__init__(clock)
         self.path = str(path)
         self._local = threading.local()
-        self._conn().executescript(SCHEMA.format(float="REAL", serial="INTEGER PRIMARY KEY AUTOINCREMENT"))
+        conn = self._conn()
+        conn.executescript(SCHEMA.format(float="REAL", serial="INTEGER PRIMARY KEY AUTOINCREMENT"))
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(onceguard_operations)")}
+        if "grp" not in columns:  # ledger file created before 0.4.0
+            conn.execute("ALTER TABLE onceguard_operations ADD COLUMN grp TEXT NOT NULL DEFAULT ''")
 
     def _conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
@@ -267,6 +305,10 @@ class PostgresLedger(BaseLedger):
             run("SELECT pg_advisory_xact_lock(?)", (7018201,))
             for statement in SCHEMA.format(float="DOUBLE PRECISION", serial="BIGSERIAL PRIMARY KEY").split(";"):
                 run(statement)
+            run("ALTER TABLE onceguard_operations ADD COLUMN IF NOT EXISTS grp TEXT NOT NULL DEFAULT ''")
+
+    def _lock_group(self, run, name: str) -> None:
+        run("SELECT pg_advisory_xact_lock(hashtext(?))", (name,))
 
     def _conn(self):
         conn = getattr(self._local, "conn", None)

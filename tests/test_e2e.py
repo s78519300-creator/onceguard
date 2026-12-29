@@ -108,3 +108,12 @@ def test_cli_and_export(tmp_path, ledger_target, provider, capsys):
     assert {event.get("status") for event in events if event["type"] == "tool_result"} == {"unknown", "ok", "error"}
     out = tmp_path / "trace.jsonl"
     assert main(["--db", str(db), "export", str(out)]) == 0 and out.read_text().count("\n") == len(events)
+
+
+def test_handoff_to_a_second_agent_pays_once_only_with_an_order_group():
+    from handoff import run as handoff
+
+    assert handoff("order+amount key")["applied"] == [40.0, 42.5]
+    grouped = handoff("order group")
+    assert grouped["applied"] == [42.5]
+    assert grouped["log"][-1] == "agent B: stopped (GroupBlocked, just_confirmed)"
