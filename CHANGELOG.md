@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- `onceguard dashboard`: a web page that lists operations with an unknown outcome and lets a person settle them. JSON endpoints for stats and operations. Local-only by default, token required for any other address.
+- `AUDIT.md`: the paid audit offer.
+
 ## 0.2.0
 
 - `async def` tools are supported, with sync or async verify lookups. A task cancelled mid-call is recorded as unknown.

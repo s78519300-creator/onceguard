@@ -56,6 +56,10 @@ def build_parser() -> argparse.ArgumentParser:
     resolve.add_argument("outcome", choices=("succeeded", "failed"))
     resolve.add_argument("--result", help="JSON result to replay to later callers")
     resolve.add_argument("--note")
+    board = commands.add_parser("dashboard", help="web page for settling unknown operations")
+    board.add_argument("--host", default="127.0.0.1")
+    board.add_argument("--port", type=int, default=8787)
+    board.add_argument("--token", help="required to listen on anything but this machine")
     export = commands.add_parser("export", help="write history as Agent Flight Recorder JSONL")
     export.add_argument("path")
     return parser
@@ -100,6 +104,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         print(f"{operation.key} is now {operation.state}")
+        return 0
+    if args.command == "dashboard":
+        from .dashboard import run
+
+        try:
+            run(ledger, args.host, args.port, args.token)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         return 0
     lines = export_afr(ledger)
     with open(args.path, "w", encoding="utf-8") as handle:

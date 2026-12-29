@@ -134,11 +134,21 @@ onceguard --db ledger.db resolve og_3f9c... failed --note "not in the dashboard"
 onceguard --db ledger.db stats
 ```
 
+Or use the web page:
+
+```bash
+onceguard --db ledger.db dashboard
+```
+
+![onceguard dashboard](docs/dashboard.png)
+
+It shows what is waiting for a person, with one button for "it happened" and one for "it did not happen". The next call from the agent gets that answer. It listens on this machine only by default; to open it to your team, pass `--host 0.0.0.0 --token <secret>` and put it behind HTTPS. `GET /api/stats` and `GET /api/operations?state=unknown` return the same data as JSON for alerts.
+
 `onceguard export trace.jsonl` writes the ledger history as [Agent Flight Recorder](https://github.com/s78519300-creator/agent-flight-recorder) events, so the same calls can be audited after the fact.
 
 ## How it was tested
 
-`pytest` runs 29 tests on SQLite. With `ONCEGUARD_TEST_DSN` set to a Postgres address, every ledger test runs on both backends: 57 tests, run here against a real PostgreSQL 16 server. The end-to-end ones use real HTTP calls to the fake provider with real timeouts, and separate operating-system processes sharing one ledger:
+`pytest` runs 35 tests on SQLite. With `ONCEGUARD_TEST_DSN` set to a Postgres address, every ledger test runs on both backends: 69 tests, run here against a real PostgreSQL 16 server. The end-to-end ones use real HTTP calls to the fake provider with real timeouts, and separate operating-system processes sharing one ledger:
 
 | Scenario | Checked |
 |---|---|
@@ -152,6 +162,7 @@ onceguard --db ledger.db stats
 | 50 asyncio tasks call the same async tool at once | One execution |
 | An asyncio task is cancelled while the request is on the wire | Recorded as unknown, later calls are not allowed to resend |
 | 60-order simulation, guarded and unguarded | Duplicates only without the guard |
+| A person settles an unknown refund on the dashboard | The agent's next call gets that result; a forged form and a missing token are rejected |
 
 ## Limits
 
@@ -161,11 +172,12 @@ onceguard --db ledger.db stats
 - **Postgres leases use the workers' clocks.** Keep machines time-synced and `lease_seconds` far larger than any clock difference. Other databases (MySQL, Redis) are not supported.
 - **Sync tools block while they wait for the ledger.** In async tools the ledger calls run in a worker thread.
 - **Tool results must be JSON-serialisable**, because they are stored and replayed.
+- **The dashboard is a single-process page with one shared token.** It has no user accounts or roles; run it behind your own HTTPS and access control.
 - **Tested with a scripted agent and a fake provider.** It has not been run against a real payment provider or in a production agent.
 
-## Help with your agent
+## Paid audit
 
-If your agent refunds, emails, books or writes to a CRM and you want its write paths checked for double execution, open an issue or contact me through my [GitHub profile](https://github.com/s78519300-creator).
+If your agent refunds, emails, books or writes to a CRM, I offer a fixed-price audit of its write paths: a 10-scenario pilot for €450 or a 40-scenario audit for €1,350. Details are in [AUDIT.md](AUDIT.md).
 
 ## Development
 
