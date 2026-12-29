@@ -46,14 +46,17 @@ class Provider:
             if self.honor_keys and key and key in self.by_key:
                 return self.by_key[key]
             refund = {"refund_id": f"RF-{len(self.refunds) + 1:05d}", "order_id": order_id, "amount": amount}
+            if key:
+                refund["idempotency_key"] = key
             self.refunds.append(refund)
             if key:
                 self.by_key[key] = refund
             return refund
 
-    def find(self, order_id: str) -> list[dict]:
+    def find(self, order_id: str, key: str | None = None) -> list[dict]:
         with self.lock:
-            return [refund for refund in self.refunds if refund["order_id"] == order_id]
+            found = [refund for refund in self.refunds if refund["order_id"] == order_id]
+            return [refund for refund in found if refund.get("idempotency_key") == key] if key else found
 
 
 def make_handler(provider: Provider) -> type[BaseHTTPRequestHandler]:
@@ -75,7 +78,8 @@ def make_handler(provider: Provider) -> type[BaseHTTPRequestHandler]:
         def do_GET(self) -> None:
             url = urlparse(self.path)
             if url.path == "/refunds":
-                self._send(200, provider.find(parse_qs(url.query).get("order_id", [""])[0]))
+                query = parse_qs(url.query)
+                self._send(200, provider.find(query.get("order_id", [""])[0], query.get("idempotency_key", [None])[0]))
             elif url.path == "/stats":
                 with provider.lock:
                     self._send(200, {"refunds": len(provider.refunds), "requests": provider.requests})

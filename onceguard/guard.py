@@ -102,6 +102,9 @@ class Guard:
             operation (``["order_id", "amount"]``). Default: every argument.
         verify: a read-only lookup. It gets the same arguments (those it
             accepts) and returns the record if the effect exists, else ``None``.
+            If it has a parameter named like ``key_param``, it also gets the
+            operation key, to look the record up by the reference the
+            provider stored instead of by order or amount.
         group: argument names that tie related operations together
             (``["order_id"]``). While one operation in a group is running or
             unconfirmed, a *different* one in the same group is refused with
@@ -152,15 +155,19 @@ class Guard:
                     return False
                 for param in inspect.signature(verify).parameters.values():
                     positional = param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY)
-                    if positional and param.default is param.empty and param.name not in values:
+                    needed = param.default is param.empty and param.name != key_param
+                    if positional and needed and param.name not in values:
                         return False
                 return True
 
-            def run_verify(values: dict[str, Any]) -> Any:
+            def run_verify(values: dict[str, Any], key: str) -> Any:
+                # The lookup also gets the operation key if it asks for it, so it can
+                # find the record by the reference the provider stored, not by guesswork.
                 params = inspect.signature(verify).parameters
+                offered = {**values, key_param: key}
                 if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                    return verify(**values)
-                return verify(**{k: v for k, v in values.items() if k in params})
+                    return verify(**offered)
+                return verify(**{k: v for k, v in offered.items() if k in params})
 
             # The logic below is written once as generators. Each ``yield``
             # hands a step to a driver: ("db", thunk) for a ledger call and
@@ -201,7 +208,7 @@ class Guard:
                 waited = ledger.clock() - operation.updated_at
                 settled = waited >= settle_seconds
                 if verify is not None:
-                    found = yield "user", lambda: run_verify(values)
+                    found = yield "user", lambda: run_verify(values, key)
                     if found:
                         yield "db", lambda: ledger.finish(key, "succeeded", result=found, source="verify")
                         yield from emit("reconciled", key)
@@ -253,7 +260,7 @@ class Guard:
                     )
                 settled = ledger.clock() - earlier.updated_at >= settle_seconds
                 if can_verify_from(earlier.identity):
-                    found = yield "user", lambda: run_verify(earlier.identity)
+                    found = yield "user", lambda: run_verify(earlier.identity, earlier.key)
                     if found:
                         yield "db", lambda: ledger.finish(earlier.key, "succeeded", result=found, source="verify")
                         yield "db", lambda: ledger.note_seen(earlier.key, key)

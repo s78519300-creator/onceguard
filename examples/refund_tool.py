@@ -29,8 +29,10 @@ def issue_refund(base_url: str, order_id: str, amount: float, idempotency_key: s
         raise
 
 
-def find_refund(base_url: str, order_id: str) -> dict | None:
-    with urllib.request.urlopen(f"{base_url}/refunds?order_id={order_id}", timeout=5) as response:
+def find_refund(base_url: str, order_id: str, idempotency_key: str | None = None) -> dict | None:
+    """Look a refund up. With a key, only the record created by that exact request matches."""
+    query = f"order_id={order_id}" + (f"&idempotency_key={idempotency_key}" if idempotency_key else "")
+    with urllib.request.urlopen(f"{base_url}/refunds?{query}", timeout=5) as response:
         found = json.loads(response.read())
     return found[0] if found else None
 

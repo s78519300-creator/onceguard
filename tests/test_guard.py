@@ -232,3 +232,25 @@ def test_events_are_reported(ledger_target):
     tool("A", 5)
     tool("A", 5)
     assert seen == ["unknown", "reconciled", "replayed"]
+
+
+def test_lookup_by_operation_key_ignores_an_older_refund_on_the_same_order(guard):
+    """An earlier, separate refund for the order must not be mistaken for this one."""
+    records = [{"refund_id": "RF-OLD", "order_id": "A", "amount": 5, "idempotency_key": "someone-else"}]
+
+    def by_order(order_id):
+        return next((r for r in records if r["order_id"] == order_id), None)
+
+    def by_key(order_id, idempotency_key):
+        return next((r for r in records if r["idempotency_key"] == idempotency_key), None)
+
+    def make(verify, name):
+        @guard.effect(identity=["order_id", "amount"], verify=verify, name=name)
+        def refund(order_id, amount, idempotency_key=None):
+            raise TimeoutError("request dropped, nothing applied")
+
+        return refund
+
+    assert make(by_order, "loose")("A", 5)["refund_id"] == "RF-OLD"  # wrong: adopts the old refund
+    with pytest.raises(EffectUnknown):
+        make(by_key, "strict")("A", 5)  # right: no record carries this operation's key

@@ -120,3 +120,12 @@ def test_handoff_to_a_second_agent_pays_once_only_with_an_order_group():
     by_person = handoff("order group, settled by a person")
     assert by_person["applied"] == [42.5]
     assert by_person["log"][-1] == "agent B: stopped (GroupBlocked, confirmed)"
+
+
+def test_provider_lookup_by_key_tells_two_refunds_on_one_order_apart(provider):
+    from refund_tool import find_refund, issue_refund
+
+    first = issue_refund(provider.base, "ORD-9", 10, idempotency_key="key-1")
+    second = issue_refund(provider.base, "ORD-9", 10, idempotency_key="key-2")
+    assert find_refund(provider.base, "ORD-9", "key-2")["refund_id"] == second["refund_id"] != first["refund_id"]
+    assert find_refund(provider.base, "ORD-9", "key-3") is None

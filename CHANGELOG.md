@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2
+
+- A `verify` lookup that has an `idempotency_key` parameter now receives the operation key, so it can find the record by the reference the provider stored instead of by order or amount. The fake provider stores and filters on that key.
+
 ## 0.4.1
 
 - Clearing a hold no longer sends anything by itself. When a refund that was unconfirmed is later settled as done, by a lookup or by a person, the next different request in that group is refused once with phase `confirmed` and the earlier record. Suggested by the Basira team.
