@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "onceguard"
-version = "0.4.2"
+version = "0.5.0"
 description = "Make an AI agent's side effects happen once: blocks duplicate refunds, emails and writes when the agent retries after a timeout."
 readme = "README.md"
 requires-python = ">=3.10"

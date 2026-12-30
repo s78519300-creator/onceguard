@@ -139,9 +139,10 @@ class BaseLedger:
         ``started`` or ``unknown``. The returned record is then that other
         operation (its ``key`` differs from the one asked for).
 
-        It is also refused once when an operation in the group was unknown
-        for a while and has since been confirmed as done: the caller gets that
-        record first, so the hold being cleared never sends anything by itself.
+        It is also refused when an operation in the group was unknown for a
+        while and has since been confirmed as done, until ``note_seen`` records
+        that the caller of this key was told. The hold being cleared never
+        sends anything by itself, and neither does replaying the same request.
         """
         now = self.clock()
         with self._tx() as run:
@@ -179,7 +180,6 @@ class BaseLedger:
                     ).fetchone()
                     if row:
                         confirmed = _operation(tuple(row))
-                        self._note_seen(run, confirmed.key, key)
                         self._log(run, confirmed.key, "group_notice", {"attempted": identity})
                         return False, confirmed
             inserted = run(
@@ -222,6 +222,7 @@ class BaseLedger:
         """Record that the caller of ``attempted_key`` was told ``op_key`` is confirmed."""
         with self._tx() as run:
             self._note_seen(run, op_key, attempted_key)
+            self._log(run, op_key, "group_acknowledged", {"attempted_key": attempted_key})
 
     def reclaim_unknown(self, key: str, lease: float) -> bool:
         """Take an ``unknown`` operation back to ``started`` for a deliberate retry."""

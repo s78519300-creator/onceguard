@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- Replaying a request is no longer treated as a decision. After an unconfirmed refund is settled as done, a different request in the group is refused on every call until the caller acknowledges the confirmed one, with `acknowledge=<its key>` on the call or `Guard.acknowledge(error)`. In 0.4.1 the second call went through automatically. Question raised by the Basira team.
+- An acknowledgement covers one request, is ignored while the earlier operation is still open, and a wrong key unlocks nothing.
+
 ## 0.4.2
 
 - A `verify` lookup that has an `idempotency_key` parameter now receives the operation key, so it can find the record by the reference the provider stored instead of by order or amount. The fake provider stores and filters on that key.

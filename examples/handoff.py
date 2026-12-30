@@ -71,6 +71,9 @@ def run(mode: str) -> dict:
         time.sleep(1.3)  # the first refund has landed by now
         if any("stopped" in line and line.startswith("agent B") for line in log):
             attempt("agent B", 40.0)  # B asks again later
+    if mode.startswith("order group"):
+        # B restarts and replays the same $40 request without a new decision.
+        attempt("agent B (automatic replay)", 40.0)
     time.sleep(0.2)
     applied = [refund["amount"] for refund in provider.find(ORDER)]
     server.shutdown()

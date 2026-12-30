@@ -106,7 +106,17 @@ The second agent gets `GroupBlocked`, with a message written for the model:
 - `confirmed`: the earlier refund was unconfirmed for a while and has since been settled as done, by a lookup or by a person. The next different request on that order is refused once with that record, so clearing the hold never sends anything by itself.
 - `running`: another worker is sending one right now.
 
-After the agent has been told, the same request goes through if it is sent again: a second refund is then a decision instead of an accident. An earlier refund that was never in doubt, or that was settled as failed, needs no such notice. `python examples/handoff.py` runs this against the fake provider:
+Being told is not enough to send it. An agent that restarts and replays the same $40 request is refused again, every time. The request goes through only with an explicit acknowledgement that names the confirmed refund:
+
+```python
+try:
+    issue_refund("ORD-7", 40)
+except GroupBlocked as told:              # told.phase == "confirmed"
+    if still_wanted(told.operation.result):
+        issue_refund("ORD-7", 40, acknowledge=told.operation.key)
+```
+
+For a model, add an optional `acknowledge` parameter to the tool schema; the refusal message tells it which value to pass. An acknowledgement covers one request, does nothing while the earlier refund is still open, and a wrong value unlocks nothing. An earlier refund that was never in doubt, or that was settled as failed, needs none. `python examples/handoff.py` runs this against the fake provider:
 
 ```text
 order+amount key: customer received $40.00 + $42.50 = $82.50
@@ -175,7 +185,7 @@ It shows what is waiting for a person, with one button for "it happened" and one
 
 ## How it was tested
 
-`pytest` runs 56 tests on SQLite. With `ONCEGUARD_TEST_DSN` set to a Postgres address, every ledger test runs on both backends: 108 tests, run here against a real PostgreSQL 16 server. The end-to-end ones use real HTTP calls to the fake provider with real timeouts, and separate operating-system processes sharing one ledger:
+`pytest` runs 57 tests on SQLite. With `ONCEGUARD_TEST_DSN` set to a Postgres address, every ledger test runs on both backends: 110 tests, run here against a real PostgreSQL 16 server. The end-to-end ones use real HTTP calls to the fake provider with real timeouts, and separate operating-system processes sharing one ledger:
 
 | Scenario | Checked |
 |---|---|
@@ -190,7 +200,8 @@ It shows what is waiting for a person, with one button for "it happened" and one
 | An asyncio task is cancelled while the request is on the wire | Recorded as unknown, later calls are not allowed to resend |
 | 60-order simulation, guarded and unguarded | Duplicates only without the guard |
 | A $42.50 refund is unconfirmed and a second agent sends $40 on the same order | Refused; after the first one lands, the second agent is told it is confirmed. One refund |
-| A person confirms the first refund before the second agent arrives | The second agent is told first and nothing is sent until it asks again |
+| A person confirms the first refund before the second agent arrives | The second agent is told first and nothing is sent |
+| The second agent restarts and replays the same request five times | Refused every time until it acknowledges the confirmed refund |
 | Six agents send different amounts on one order at the same moment | One request sent |
 | A person settles an unknown refund on the dashboard | The agent's next call gets that result; a forged form and a missing token are rejected |
 

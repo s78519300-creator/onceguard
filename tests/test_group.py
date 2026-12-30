@@ -95,8 +95,12 @@ def test_lookup_settles_the_first_and_tells_the_second_agent(guard, clock):
         tool("ORD-7", 40)
     assert caught.value.phase == "just_confirmed" and "RF-LATE" in str(caught.value)
     assert len(bank.refunds) == 1
-    # The open question is closed. A second refund is now a decision, not an accident.
-    assert tool("ORD-7", 40)["amount"] == 40
+    # Replaying the same request is not a decision: it is refused again.
+    with pytest.raises(GroupBlocked) as again:
+        tool("ORD-7", 40)
+    assert again.value.phase == "confirmed" and len(bank.refunds) == 1
+    # Saying "I have seen RF-LATE and still want this" is a decision.
+    assert tool("ORD-7", 40, acknowledge=caught.value.operation.key)["amount"] == 40
 
 
 def test_lookup_that_finds_nothing_keeps_the_order_blocked(guard, clock):
@@ -225,6 +229,7 @@ def test_hold_cleared_by_a_person_does_not_send_the_second_refund_unseen(guard):
     assert told.value.phase == "confirmed" and "RF-1" in str(told.value)
     assert [refund["amount"] for refund in bank.refunds] == [42.5]
     # Having been told, the agent may still decide the $40 is wanted.
+    guard.acknowledge(told.value)
     assert tool("ORD-7", 40)["amount"] == 40
 
 
@@ -242,17 +247,47 @@ def test_hold_cleared_by_the_first_agents_own_lookup_is_also_announced(guard, cl
     assert told.value.phase == "confirmed" and len(bank.refunds) == 1
 
 
-def test_each_new_request_is_told_once_and_only_once(guard):
+def test_automatic_replay_is_refused_until_the_caller_acknowledges(guard):
+    """A restarted agent that replays the same request has not made a decision."""
     bank = Bank()
     tool = make_tool(guard, bank)
     bank.lose_next = True
     with pytest.raises(EffectUnknown) as first:
         tool("ORD-7", 42.5)
+    earlier = first.value.operation.key
+    guard.resolve(earlier, "succeeded", result={"refund_id": "RF-1"})
+    for _ in range(5):
+        with pytest.raises(GroupBlocked) as told:
+            tool("ORD-7", 40)
+        assert told.value.phase == "confirmed" and f"acknowledge='{earlier}'" in str(told.value)
+    assert [refund["amount"] for refund in bank.refunds] == [42.5]
+    # An acknowledgement for one request does not cover a different one.
+    assert tool("ORD-7", 40, acknowledge=earlier)["amount"] == 40
+    with pytest.raises(GroupBlocked):
+        tool("ORD-7", 39)
+    # A wrong reference does not unlock anything.
+    with pytest.raises(GroupBlocked):
+        tool("ORD-7", 39, acknowledge="og_not_the_right_one")
+    assert tool("ORD-7", 39, acknowledge=earlier)["amount"] == 39
+
+
+def test_acknowledge_is_refused_while_the_earlier_refund_is_still_open(guard):
+    bank = Bank()
+    tool = make_tool(guard, bank)
+    bank.lose_next = True
+    with pytest.raises(EffectUnknown) as first:
+        tool("ORD-7", 42.5)
+    with pytest.raises(GroupBlocked) as blocked:
+        tool("ORD-7", 40, acknowledge=first.value.operation.key)  # cannot skip an open question
+    assert blocked.value.phase == "unconfirmed"
+    with pytest.raises(ValueError):
+        guard.acknowledge(blocked.value)
+    assert [refund["amount"] for refund in bank.refunds] == [42.5]
+    # The early acknowledgement must not count once the refund is confirmed.
     guard.resolve(first.value.operation.key, "succeeded", result={"refund_id": "RF-1"})
-    for amount in (40, 39):
-        with pytest.raises(GroupBlocked):
-            tool("ORD-7", amount)
-        assert tool("ORD-7", amount)["amount"] == amount
+    with pytest.raises(GroupBlocked) as told:
+        tool("ORD-7", 40)
+    assert told.value.phase == "confirmed" and len(bank.refunds) == 1
 
 
 def test_refund_that_was_never_in_doubt_needs_no_announcement(guard):

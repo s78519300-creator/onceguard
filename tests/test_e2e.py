@@ -116,10 +116,14 @@ def test_handoff_to_a_second_agent_pays_once_only_with_an_order_group():
     assert handoff("order+amount key")["applied"] == [40.0, 42.5]
     grouped = handoff("order group")
     assert grouped["applied"] == [42.5]
-    assert grouped["log"][-1] == "agent B: stopped (GroupBlocked, just_confirmed)"
+    assert grouped["log"][-2] == "agent B: stopped (GroupBlocked, just_confirmed)"
+    assert grouped["log"][-1] == "agent B (automatic replay): stopped (GroupBlocked, confirmed)"
     by_person = handoff("order group, settled by a person")
     assert by_person["applied"] == [42.5]
-    assert by_person["log"][-1] == "agent B: stopped (GroupBlocked, confirmed)"
+    assert by_person["log"][-2:] == [
+        "agent B: stopped (GroupBlocked, confirmed)",
+        "agent B (automatic replay): stopped (GroupBlocked, confirmed)",
+    ]
 
 
 def test_provider_lookup_by_key_tells_two_refunds_on_one_order_apart(provider):

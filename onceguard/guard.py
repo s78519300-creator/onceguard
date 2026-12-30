@@ -45,13 +45,16 @@ class GroupBlocked(GuardError):
     ``operation`` is that earlier operation. ``phase`` is ``"running"``,
     ``"unconfirmed"`` (sent, outcome unknown), ``"just_confirmed"`` (this
     call's lookup found it) or ``"confirmed"`` (it was settled earlier, by a
-    lookup or a person, and this caller had not been told yet). In the last
-    two nothing new was sent: decide again knowing the earlier one went through.
+    lookup or a person). In the last two nothing new was sent, and nothing
+    will be until the caller acknowledges the earlier operation: pass
+    ``acknowledge=<its key>`` on the next call, or call ``Guard.acknowledge``.
+    Replaying the same request without that is refused again.
     """
 
-    def __init__(self, message: str, operation: Operation, phase: str) -> None:
+    def __init__(self, message: str, operation: Operation, phase: str, attempted_key: str = "") -> None:
         super().__init__(message, operation)
         self.phase = phase
+        self.attempted_key = attempted_key
 
 
 def _looks_like_lost_response(exc: BaseException) -> bool:
@@ -90,6 +93,7 @@ class Guard:
         group: Iterable[str] | None = None,
         scope: str | Callable[..., str] = "",
         key_param: str = "idempotency_key",
+        ack_param: str = "acknowledge",
         provider_idempotent: bool = False,
         settle_seconds: float = 0.0,
         window_seconds: float | None = None,
@@ -111,6 +115,9 @@ class Guard:
             ``GroupBlocked``, so a second agent cannot send a $40 refund on an
             order whose $42.50 refund is still an open question.
         scope: extra text mixed into the key, such as a tenant or ticket id.
+        ack_param: name of the extra keyword a caller passes to say it has
+            seen a confirmed earlier operation in the group. Its value is that
+            operation's key. Add it to the tool schema you give the model.
         key_param: if the tool has a parameter with this name, the operation
             key is passed in, so the provider can deduplicate too.
         provider_idempotent: set True only if the provider really deduplicates
@@ -130,6 +137,8 @@ class Guard:
             signature = inspect.signature(fn)
             tool = name or fn.__name__
             takes_key = key_param in signature.parameters
+            # The acknowledgement is consumed here unless the tool has a parameter of that name.
+            takes_ack = ack_param not in signature.parameters
             ledger = self.ledger
 
             def bind(args: tuple, kwargs: dict) -> dict[str, Any]:
@@ -249,28 +258,29 @@ class Guard:
                     raise GroupBlocked(
                         f"An earlier '{tool}' for the same {about} was unconfirmed for a while and has since been confirmed "
                         f"as done ({what}, result {json.dumps(earlier.result, default=str)}). Nothing new was sent. "
-                        f"Check whether this new one is still wanted before calling again.",
-                        earlier, "confirmed",
+                        f"Decide whether this new one is still wanted. If it is, call again with "
+                        f"{ack_param}='{earlier.key}'. Calling again without it changes nothing.",
+                        earlier, "confirmed", key,
                     )
                 if earlier.state == "started":
                     raise GroupBlocked(
                         f"Another '{tool}' for the same {about} is running right now ({what}). "
                         f"Do not send a new one; wait for its result.",
-                        earlier, "running",
+                        earlier, "running", key,
                     )
                 settled = ledger.clock() - earlier.updated_at >= settle_seconds
                 if can_verify_from(earlier.identity):
                     found = yield "user", lambda: run_verify(earlier.identity, earlier.key)
                     if found:
                         yield "db", lambda: ledger.finish(earlier.key, "succeeded", result=found, source="verify")
-                        yield "db", lambda: ledger.note_seen(earlier.key, key)
                         yield from emit("reconciled", earlier.key)
                         confirmed = yield "db", lambda: ledger.get(earlier.key)
                         raise GroupBlocked(
                             f"An earlier '{tool}' for the same {about} was sent before and has just been confirmed as done "
                             f"({what}, result {json.dumps(found, default=str)}). Nothing new was sent. "
-                            f"Check whether this new one is still wanted before calling again.",
-                            confirmed, "just_confirmed",
+                            f"Decide whether this new one is still wanted. If it is, call again with "
+                            f"{ack_param}='{earlier.key}'. Calling again without it changes nothing.",
+                            confirmed, "just_confirmed", key,
                         )
                     if settled:
                         yield "db", lambda: ledger.mark_verified_empty(earlier.key)
@@ -278,12 +288,18 @@ class Guard:
                     f"An earlier '{tool}' for the same {about} was sent and is not confirmed ({what}). "
                     f"Do not send a new one: both could apply. Tell the user it is still being checked and escalate to a "
                     f"person (operation {earlier.key}).",
-                    earlier, "unconfirmed",
+                    earlier, "unconfirmed", key,
                 )
 
-            def call(values: dict[str, Any]):
+            def call(values: dict[str, Any], acknowledged: str | None = None):
                 key, ident, where = describe(values)
                 grouped = group_key(values)
+                if acknowledged:
+                    # Only a confirmed operation can be acknowledged. An acknowledgement
+                    # sent while it is still open must not count later.
+                    earlier = yield "db", lambda: ledger.get(acknowledged)
+                    if earlier is not None and earlier.state == "succeeded":
+                        yield "db", lambda: ledger.note_seen(acknowledged, key)
                 owned, operation = yield "db", lambda: ledger.claim(
                     key, tool, ident, where, lease_seconds, window_seconds, grouped
                 )
@@ -343,18 +359,29 @@ class Guard:
 
                 @functools.wraps(fn)
                 async def wrapper(*args: Any, **kwargs: Any) -> Any:
-                    return await adrive(call(bind(args, kwargs)))
+                    acknowledged = kwargs.pop(ack_param, None) if takes_ack else None
+                    return await adrive(call(bind(args, kwargs), acknowledged))
 
             else:
 
                 @functools.wraps(fn)
                 def wrapper(*args: Any, **kwargs: Any) -> Any:
-                    return drive(call(bind(args, kwargs)))
+                    acknowledged = kwargs.pop(ack_param, None) if takes_ack else None
+                    return drive(call(bind(args, kwargs), acknowledged))
 
             wrapper.onceguard_key = lambda *a, **k: describe(bind(a, k))[0]  # type: ignore[attr-defined]
             return wrapper
 
         return decorate
+
+    def acknowledge(self, blocked: GroupBlocked) -> None:
+        """Record that the caller has seen a confirmed earlier operation and still wants the new one.
+
+        Same effect as passing ``acknowledge=blocked.operation.key`` on the next call.
+        """
+        if blocked.phase not in ("confirmed", "just_confirmed"):
+            raise ValueError(f"nothing to acknowledge while the earlier operation is {blocked.phase}")
+        self.ledger.note_seen(blocked.operation.key, blocked.attempted_key)
 
     def resolve(self, key: str, outcome: str, result: Any = None, note: str | None = None) -> Operation:
         """A person settles an unknown operation after checking the real system."""
