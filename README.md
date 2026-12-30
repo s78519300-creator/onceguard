@@ -175,7 +175,7 @@ It shows what is waiting for a person, with one button for "it happened" and one
 
 ## How it was tested
 
-`pytest` runs 54 tests on SQLite. With `ONCEGUARD_TEST_DSN` set to a Postgres address, every ledger test runs on both backends: 104 tests, run here against a real PostgreSQL 16 server. The end-to-end ones use real HTTP calls to the fake provider with real timeouts, and separate operating-system processes sharing one ledger:
+`pytest` runs 56 tests on SQLite. With `ONCEGUARD_TEST_DSN` set to a Postgres address, every ledger test runs on both backends: 108 tests, run here against a real PostgreSQL 16 server. The end-to-end ones use real HTTP calls to the fake provider with real timeouts, and separate operating-system processes sharing one ledger:
 
 | Scenario | Checked |
 |---|---|
@@ -196,7 +196,7 @@ It shows what is waiting for a person, with one button for "it happened" and one
 
 ## Limits
 
-- **It needs a stable identity.** Two different operations with the same identity fields look like one. Use `scope` or `window_seconds` when a customer can legitimately get the same refund twice.
+- **It needs the right identity.** With `identity=["order_id", "amount"]`, two real partial refunds of $20 on one order share a key, so the second gets the first result back and the customer is $20 short. When the same amount can legitimately repeat, put the business request in the key, for example `identity=["order_id", "amount", "refund_request_id"]`: two requests both go out, and a retry of either one is still stopped. `scope` and `window_seconds` are coarser ways to do the same.
 - **Groups only stop what goes through the guard.** A refund made by a person in the provider's dashboard, or by a system that does not use the same ledger, is invisible to it.
 - **"Not found" is not "failed".** Without `provider_idempotent`, a dropped request stays unknown until a person resolves it. That is on purpose.
 - **A lookup result is trusted as given.** onceguard does not compare the record with the request, so `verify` must look up the right thing. A lookup by order alone can pick up an older, separate refund on that order. If the provider stores the idempotency key, give `verify` an `idempotency_key` parameter and look the record up by it; where no such reference exists, the honest result is "unknown".

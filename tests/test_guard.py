@@ -254,3 +254,26 @@ def test_lookup_by_operation_key_ignores_an_older_refund_on_the_same_order(guard
     assert make(by_order, "loose")("A", 5)["refund_id"] == "RF-OLD"  # wrong: adopts the old refund
     with pytest.raises(EffectUnknown):
         make(by_key, "strict")("A", 5)  # right: no record carries this operation's key
+
+
+def test_two_partial_refunds_of_the_same_amount_collapse_without_a_request_id(guard):
+    """The opposite mistake: a real second refund that looks like a retry."""
+    bank = Bank()
+    tool = make_tool(guard, bank)
+    tool("A", 20)
+    assert tool("A", 20)["refund_id"] == "RF-1"  # second partial refund never sent
+    assert len(bank.refunds) == 1
+
+
+def test_request_id_in_the_identity_separates_partial_refunds_and_still_stops_retries(guard):
+    bank = Bank()
+
+    @guard.effect(identity=["order_id", "amount", "refund_request_id"], verify=None, name="issue_refund")
+    def issue_refund(order_id, amount, refund_request_id):
+        return bank.refund(order_id, amount)
+
+    first = issue_refund("A", 20, "REQ-1")
+    second = issue_refund("A", 20, "REQ-2")  # a different customer request: goes out
+    again = issue_refund("A", 20, "REQ-2")  # the agent retries REQ-2: answered from the ledger
+    assert first["refund_id"] != second["refund_id"] and again == second
+    assert len(bank.refunds) == 2
