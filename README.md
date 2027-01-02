@@ -17,6 +17,8 @@ onceguard is a small Python library that wraps the tools that change something (
 
 No dependencies for the default SQLite ledger. No API key. One decorator. Works with normal and `async def` tools, on one machine or on many with Postgres.
 
+> **Want your own agent checked?** I do a fixed-price audit of its write paths: a 10-scenario pilot for €450 or a 40-scenario audit for €1,350, on test accounts only. Details are in [AUDIT.md](AUDIT.md).
+
 ## The numbers
 
 `python examples/simulate.py` starts a fake payment provider that fails the way real ones do (lost answers, 500 after commit, late commits, dropped requests) and sends 300 refunds through a stubborn agent that retries up to 4 times, even when told not to.
